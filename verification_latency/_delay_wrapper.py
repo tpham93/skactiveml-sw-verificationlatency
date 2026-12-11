@@ -8,13 +8,15 @@ from skactiveml.base import (
     SingleAnnotatorStreamQueryStrategy,
     SkactivemlClassifier,
 )
+from skactiveml.classifier import ParzenWindowClassifier
 from skactiveml.utils import (
+    check_n_features,
     check_type,
     check_random_state,
     call_func,
 )
 from skactiveml.base import QueryStrategy
-from skactiveml.stream import Split
+from skactiveml.stream import PeriodicSampling, Split, StreamRandomSampling
 
 # import inspect
 
@@ -187,7 +189,7 @@ class SingleAnnotStreamBasedQueryStrategyWrapper(QueryStrategy):
         candidates = check_array(candidates, **check_candidates_params)
 
         # Check number of features.
-        self._check_n_features(candidates, reset=reset)
+        check_n_features(self, candidates, reset=reset)
 
         # Check return_utilities.
         check_scalar(return_utilities, "return_utilities", bool)
@@ -318,6 +320,36 @@ class SingleAnnotStreamBasedQueryStrategyDelayWrapper(
                     type(self.base_query_strategy_)
                 )
             )
+
+    def _select_batch(self, candidates, queried_indices, utilities):
+        if len(candidates) <= 1:
+            return queried_indices, utilities
+
+        strategy = self.base_query_strategy_
+        budget_manager = getattr(strategy, "budget_manager_", None)
+        if budget_manager is not None:
+            batch_indices = budget_manager.query_by_utility(np.asarray(utilities))
+            return batch_indices, utilities
+        if type(strategy) in (PeriodicSampling, StreamRandomSampling):
+            return strategy.query(candidates, return_utilities=True)
+        return queried_indices, utilities
+
+    def _simulate_label_probabilities(self, X_pending, clf, X, y, sample_weight):
+        simulator = clone(clf).fit(X=X, y=y, sample_weight=sample_weight)
+        frequencies = simulator.predict_freq(X_pending) + self.delay_prior
+        mass = frequencies.sum(axis=1, keepdims=True)
+        probabilities = np.divide(
+            frequencies,
+            mass,
+            out=np.full_like(frequencies, 1.0 / len(simulator.classes_), dtype=float),
+            where=mass > 0,
+        )
+        return probabilities, simulator.classes_
+
+    def _validate_delay_prior(self):
+        check_scalar(self.delay_prior, "delay_prior", (float, int), min_val=0.0)
+        if not np.isfinite(self.delay_prior):
+            raise ValueError("delay_prior must be finite.")
 
     def _validate_X_y_sample_weight(self, X, y, sample_weight):
         """Validate if X, y and sample_weight are numeric and of equal lenght.
@@ -661,6 +693,9 @@ class ForgettingWrapper(SingleAnnotStreamBasedQueryStrategyDelayWrapper):
                 queried_indices.append(i)
             utilities.extend(utility)
 
+        queried_indices, utilities = self._select_batch(
+            candidates, queried_indices, utilities
+        )
         if return_utilities:
             return queried_indices, utilities
         else:
@@ -999,16 +1034,16 @@ class BaggingDelaySimulationWrapper(
 
                 X_B_n = X[map_B_n, :]
                 # calculate p^L
-                probabilities = self.get_class_probabilities(
-                    X_B_n, clf, X, y, sample_weight
+                probabilities, classes = self.get_class_probabilities(
+                    X_B_n, clf, X, y, sample_weight, return_classes=True
                 )
                 # tmp_queried_indices = []
                 tmp_avg_utilities = []
                 sum_utilities = np.zeros(self.K)
-                # simulate randomly sampleing future instances
+                # simulate randomly sampling future instances
                 for _ in range(self.K):
                     # list of 0 exept instance to be aquired
-                    y_B_n = np.argmax(
+                    sampled_classes = np.argmax(
                         [
                             self.random_state_.multinomial(1, p_d)
                             for p_d in probabilities
@@ -1016,11 +1051,7 @@ class BaggingDelaySimulationWrapper(
                         axis=1,
                     )
                     new_y = np.copy(y)
-                    new_y[map_B_n] = y_B_n
-                    new_ty = np.copy(ty)
-                    new_ty[map_B_n] = (
-                        np.max([ty, tX]) + tcandidates_current
-                    ) / 2
+                    new_y[map_B_n] = classes[sampled_classes]
 
                     query_kwargs = {
                         "candidates": candidates[[i], :],
@@ -1028,7 +1059,7 @@ class BaggingDelaySimulationWrapper(
                         "X": X,
                         "y": new_y,
                         "tX": tX,
-                        "ty": new_ty,
+                        "ty": ty,
                         "tcandidates": [tcandidates[i]],
                         "ty_cand": [ty_cand[i]],
                         "acquisitions": acquisitions,
@@ -1045,10 +1076,11 @@ class BaggingDelaySimulationWrapper(
                     else:
                         query_kwargs.update(al_kwargs)
 
-                    _, utilities = call_func(
-                        self.base_query_strategy_.query, **query_kwargs
+                    sample, utility = call_func(
+                        self.base_query_strategy_.query,
+                        **{**kwargs, **query_kwargs},
                     )
-                    sum_utilities += utilities[0]
+                    sum_utilities += utility[0]
                 tmp_avg_utilities = sum_utilities / self.K
                 avg_utilities.append(tmp_avg_utilities[0])
             else:
@@ -1075,7 +1107,8 @@ class BaggingDelaySimulationWrapper(
                 else:
                     query_kwargs.update(al_kwargs)
                 _, utilities = call_func(
-                    self.base_query_strategy_.query, **query_kwargs
+                    self.base_query_strategy_.query,
+                    **{**kwargs, **query_kwargs},
                 )
                 avg_utilities.append(utilities[0])
 
@@ -1092,7 +1125,9 @@ class BaggingDelaySimulationWrapper(
         else:
             return queried_indices
 
-    def get_class_probabilities(self, X_B_n, clf, X, y, sample_weight):
+    def get_class_probabilities(
+        self, X_B_n, clf, X, y, sample_weight, *, return_classes=False
+    ):
         """Calculate the probabilities for the simulating 'X_B_n' window.
 
         Parameters
@@ -1106,19 +1141,21 @@ class BaggingDelaySimulationWrapper(
             Labels of the input samples 'X'. There may be missing labels.
         sample_weight : array-like of shape (n_samples,) (default=None)
             Sample weights for X, used to fit the clf.
+        return_classes : bool, default=False
+            Return the simulator's class labels alongside the probabilities.
 
         Returns
         -------
-        probabilities : ndarray of shape (n_probabilities,)
-            List of probabilities for 'X_B_n'
+        probabilities : ndarray of shape (n_pending_samples, n_classes)
+            Class probabilities for each pending sample.
+        classes : ndarray of shape (n_classes,)
+            Class labels in probability-column order, if requested.
         """
-        pwc = clf
-        pwc.fit(X=X, y=y, sample_weight=sample_weight)
-        frequencies = pwc.predict_freq(X_B_n)
-        frequencies_w_prior = frequencies + self.delay_prior
-        probabilities = frequencies_w_prior / np.sum(
-            frequencies_w_prior, axis=1, keepdims=True
+        probabilities, classes = self._simulate_label_probabilities(
+            X_B_n, clf, X, y, sample_weight
         )
+        if return_classes:
+            return probabilities, classes
         return probabilities
 
     def update(self, candidates, queried_indices, budget_manager_param_dict):
@@ -1284,13 +1321,6 @@ class BaggingDelaySimulationWrapper(
                     + " K must be greater than 0."
                 )
 
-    def _validate_delay_prior(self):
-        """Validate if delay_prior a float and greater than 0."""
-        if self.delay_prior is not None:
-            check_scalar(
-                self.delay_prior, "delay_prior", (float, int), min_val=0.0
-            )
-
     def _validate_clf(self, clf, X, y, sample_weight, fit_clf):
         """Validate if clf is a valid SkactivemlClassifier. If clf is
         untrained, clf is trained using X, y and sample_weight.
@@ -1447,9 +1477,28 @@ class FuzzyDelaySimulationWrapper(
 
                 X_B_n = X[map_B_n, :]
 
-                probabilities = self.get_class_probabilities(
-                    X_B_n, clf, X, y, sample_weight
+                probabilities, classes = self.get_class_probabilities(
+                    X_B_n, clf, X, y, sample_weight, return_classes=True
                 )
+
+                pending_tX = tX[map_B_n]
+                pending_ty = ty[map_B_n]
+                scoring_clf = clone(clf)
+                if (
+                    isinstance(clf, ParzenWindowClassifier)
+                    and clf.metric == "rbf"
+                    and (clf.metric_dict or {}).get("gamma") == "mean"
+                ):
+                    # Estimate gamma before expanding each pending observation.
+                    reference_y = y.copy()
+                    reference_y[map_B_n] = classes[probabilities.argmax(axis=1)]
+                    reference_clf = clone(clf).fit(
+                        X, reference_y, sample_weight=sample_weight
+                    )
+                    scoring_clf.set_params(metric_dict={
+                        **clf.metric_dict,
+                        "gamma": reference_clf.metric_dict_["gamma"],
+                    })
 
                 if sample_weight is None:
                     sample_weight = np.ones(len(y))
@@ -1459,17 +1508,16 @@ class FuzzyDelaySimulationWrapper(
                 add_tX = []
                 add_ty = []
                 add_sample_weight = []
-                simulate_ty = (np.max([ty, tX]) + tcandidates_current) / 2
                 tmp_queried_indices = []
                 tmp_utilities = []
                 add_acquisitions = []
                 for count in range(len(X_B_n)):
                     for c in range(probabilities.shape[1]):
                         add_X.append(X_B_n[count])
-                        add_y.append(c)
-                        add_tX.append(tX[map_B_n][count])
+                        add_y.append(classes[c])
+                        add_tX.append(pending_tX[count])
                         add_sample_weight.append(probabilities[count, c])
-                        add_ty.append(simulate_ty)
+                        add_ty.append(pending_ty[count])
                         add_acquisitions.append(True)
                 new_acquisitions = np.concatenate(
                     [acquisitions, add_acquisitions]
@@ -1484,7 +1532,7 @@ class FuzzyDelaySimulationWrapper(
 
                 query_kwargs = {
                     "candidates": candidates[[i], :],
-                    "clf": clone(clf),
+                    "clf": scoring_clf,
                     "X": new_X,
                     "y": new_y,
                     "tX": new_tX,
@@ -1528,8 +1576,6 @@ class FuzzyDelaySimulationWrapper(
                     "fit_clf": True,
                 }
 
-                new_kwargs = dict(kwargs)
-                new_kwargs.update(query_kwargs)
                 base_query_strategy_is_delay_wrapper = isinstance(
                     self.base_query_strategy_,
                     SingleAnnotStreamBasedQueryStrategyDelayWrapper,
@@ -1539,23 +1585,23 @@ class FuzzyDelaySimulationWrapper(
                 else:
                     query_kwargs.update(al_kwargs)
                 tmp_queried_indices, tmp_utilities = call_func(
-                    self.base_query_strategy_.query, **new_kwargs
+                    self.base_query_strategy_.query, **{**kwargs, **query_kwargs}
                 )
                 if len(tmp_queried_indices):
                     queried_indices.append(i)
                 utilities.append(tmp_utilities[0])
 
-        # update base_query_strategy
-        # queried = np.zeros(len(candidates))
-        # queried[tmp_queried_indices] = 1
-        # kwargs = dict(utilities=utilities)
-
+        queried_indices, utilities = self._select_batch(
+            candidates, queried_indices, utilities
+        )
         if return_utilities:
             return queried_indices, utilities
         else:
             return queried_indices
 
-    def get_class_probabilities(self, X_B_n, clf, X, y, sample_weight):
+    def get_class_probabilities(
+        self, X_B_n, clf, X, y, sample_weight, *, return_classes=False
+    ):
         """Calculate the probabilities for the simulating 'X_B_n' window.
 
         Parameters
@@ -1569,19 +1615,21 @@ class FuzzyDelaySimulationWrapper(
             Labels of the input samples 'X'. There may be missing labels.
         sample_weight : array-like of shape (n_samples,) (default=None)
             Sample weights for X, used to fit the clf.
+        return_classes : bool, default=False
+            Return the simulator's class labels alongside the probabilities.
 
         Returns
         -------
-        probabilities : ndarray of shape (n_probabilities,)
-            List of probabilities for 'X_B_n'
+        probabilities : ndarray of shape (n_pending_samples, n_classes)
+            Class probabilities for each pending sample.
+        classes : ndarray of shape (n_classes,)
+            Class labels in probability-column order, if requested.
         """
-        pwc = clf
-        pwc.fit(X=X, y=y, sample_weight=sample_weight)
-        frequencies = pwc.predict_freq(X_B_n)
-        frequencies_w_prior = frequencies + self.delay_prior
-        probabilities = frequencies_w_prior / np.sum(
-            frequencies_w_prior, axis=1, keepdims=True
+        probabilities, classes = self._simulate_label_probabilities(
+            X_B_n, clf, X, y, sample_weight
         )
+        if return_classes:
+            return probabilities, classes
         return probabilities
 
     def update(self, candidates, queried_indices, budget_manager_param_dict):
@@ -1715,6 +1763,7 @@ class FuzzyDelaySimulationWrapper(
             reset=reset,
             **check_candidates_params
         )
+
         self._validate_delay_prior()
         clf = self._validate_clf(clf, X, y, sample_weight, fit_clf)
 
@@ -1758,10 +1807,3 @@ class FuzzyDelaySimulationWrapper(
         if fit_clf:
             clf = clone(clf).fit(X, y, sample_weight)
         return clf
-
-    def _validate_delay_prior(self):
-        """Validate if delay_prior a float and greater than 0."""
-        if self.delay_prior is not None:
-            check_scalar(
-                self.delay_prior, "delay_prior", (float, int), min_val=0.0
-            )
